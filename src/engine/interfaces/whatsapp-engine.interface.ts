@@ -210,12 +210,21 @@ export interface EngineEventCallbacks {
   onStateChanged?: (state: EngineStatus) => void;
 }
 
+/** How an engine's browser is closed when the engine is torn down. */
+export interface EngineCloseOptions {
+  /**
+   * How long the browser may take to exit by itself before its process is ended. Defaults to the
+   * engine's own setting, which is kept short because a stop or a delete has a caller waiting on it.
+   */
+  closeTimeoutMs?: number;
+}
+
 export interface IWhatsAppEngine {
   // Lifecycle
   initialize(callbacks: EngineEventCallbacks): Promise<void>;
   disconnect(): Promise<void>; // Closes browser but keeps session (can reconnect without QR)
   logout(): Promise<void>; // Logs out and clears session data (requires QR scan again)
-  destroy(): Promise<void>;
+  destroy(options?: EngineCloseOptions): Promise<void>;
 
   // Status
   getStatus(): EngineStatus;

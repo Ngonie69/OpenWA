@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { execFileSync } from 'child_process';
+import { ChildProcess, execFileSync } from 'child_process';
 import { Client, LocalAuth, Message, MessageMedia } from 'whatsapp-web.js';
 import * as qrcode from 'qrcode';
 import * as path from 'path';
@@ -7,6 +7,7 @@ import {
   IWhatsAppEngine,
   EngineStatus,
   EngineEventCallbacks,
+  EngineCloseOptions,
   MessageResult,
   MediaInput,
   IncomingMessage,
@@ -71,6 +72,21 @@ function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Promise<bo
       resolve(true);
     };
     promise.then(settled, settled);
+  });
+}
+
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+/** Resolves once the process has exited, at once if it already has. */
+function processExited(child: ChildProcess): Promise<void> {
+  return new Promise(resolve => {
+    if (hasExited(child)) {
+      resolve();
+      return;
+    }
+    child.once('exit', () => resolve());
   });
 }
 
@@ -373,9 +389,15 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
    * cannot launch against it. The profile is kept either way: this is how the browser already ends
    * whenever the gateway itself is killed.
    *
+   * The close counts as done once the browser's process has exited, not when whatsapp-web.js says so.
+   * Its destroy skips the close and returns at once when its connection to the browser has already
+   * dropped, which is the case after every disconnect: whatsapp-web.js has started closing the
+   * browser itself by then. Taking that answer as done launched the next browser against a profile
+   * the old one still held, and the start failed with "The browser is already running".
+   *
    * A start still waiting on this client ends first, with EngineStartCancelledError.
    */
-  private async closeClient(client: Client): Promise<void> {
+  private async closeClient(client: Client, closeTimeoutMs?: number): Promise<void> {
     const pending = this.pendingStart?.client === client ? this.pendingStart : null;
     if (pending) {
       this.pendingStart = null;
@@ -383,30 +405,36 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       await this.browserHandedOver(pending);
     }
 
-    const browserPid = client.pupBrowser?.process()?.pid;
-    const timeoutMs = this.config.browserCloseTimeoutMs ?? DEFAULT_BROWSER_CLOSE_TIMEOUT_MS;
+    const browserProcess = client.pupBrowser?.process() ?? null;
+    const timeoutMs = closeTimeoutMs ?? this.config.browserCloseTimeoutMs ?? DEFAULT_BROWSER_CLOSE_TIMEOUT_MS;
 
     const closing = client.destroy();
-    if (await settlesWithin(closing, timeoutMs)) {
+    const closed = Promise.allSettled([closing, browserProcess ? processExited(browserProcess) : undefined]);
+    if (await settlesWithin(closed, timeoutMs)) {
       await closing;
       return;
     }
 
-    if (browserPid === undefined) {
+    if (!browserProcess || browserProcess.pid === undefined) {
       this.logger.warn(
         `Browser for ${this.config.sessionId} had not closed after ${timeoutMs}ms and has no process to end`,
       );
       return;
     }
 
+    if (hasExited(browserProcess)) {
+      // The process is gone and the profile with it; only whatsapp-web.js's own close is still going
+      return;
+    }
+
     this.logger.warn(
-      `Browser for ${this.config.sessionId} had not closed after ${timeoutMs}ms; ending process ${browserPid}`,
+      `Browser for ${this.config.sessionId} had not closed after ${timeoutMs}ms; ending process ${browserProcess.pid}`,
     );
-    endProcessTree(browserPid);
+    endProcessTree(browserProcess.pid);
 
     // The close was waiting on that process. Its outcome no longer matters, only that it is over
     // before a start is allowed to launch against the same profile.
-    await settlesWithin(closing, BROWSER_END_SETTLE_MS);
+    await settlesWithin(closed, BROWSER_END_SETTLE_MS);
   }
 
   async disconnect(): Promise<void> {
@@ -443,9 +471,9 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     }
   }
 
-  async destroy(): Promise<void> {
+  async destroy(options?: EngineCloseOptions): Promise<void> {
     if (this.client) {
-      await this.closeClient(this.client);
+      await this.closeClient(this.client, options?.closeTimeoutMs);
       this.client = null;
       this.setStatus(EngineStatus.DISCONNECTED);
     }
