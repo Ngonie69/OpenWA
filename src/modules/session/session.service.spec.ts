@@ -921,5 +921,79 @@ describe('SessionService', () => {
       expect(engineFactory.create).toHaveBeenCalledTimes(2);
       expect(service.isActive('sess-uuid-1')).toBe(true);
     });
+
+    it('gives the old browser the longer time to close, and launches the next one only after it', async () => {
+      await reconnectUntilOldBrowserCloses();
+      expect(mockEngine.destroy).toHaveBeenCalledWith({ closeTimeoutMs: 60 * 1000 });
+
+      oldBrowserClosed();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(engineFactory.create).toHaveBeenCalledTimes(2);
+      expect(service.isActive('sess-uuid-1')).toBe(true);
+    });
+  });
+
+  // ── reconnects through a long outage ──────────────────────────────
+
+  describe('reconnects that keep failing', () => {
+    const MINUTE_MS = 60 * 1000;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+      // Every start fails, as they did while a disk defrag stalled the host for half an hour
+      mockEngine.initialize.mockRejectedValue(new Error('Page.navigate timed out'));
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    async function startThatFails(): Promise<void> {
+      await expect(service.start('sess-uuid-1')).rejects.toThrow('Page.navigate timed out');
+      expect(engineFactory.create).toHaveBeenCalledTimes(1);
+    }
+
+    it('go on past five attempts, then once every five minutes', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      await startThatFails();
+
+      // Waits of 5, 10, 20, 40, 80, 160 and 300 s, each with up to 1 s of jitter, all end by 622 s
+      await jest.advanceTimersByTimeAsync(11 * MINUTE_MS);
+      expect(engineFactory.create).toHaveBeenCalledTimes(8);
+
+      // ...and from then on the wait stays at five minutes instead of giving up
+      await jest.advanceTimersByTimeAsync(5 * MINUTE_MS + 1000);
+      expect(engineFactory.create).toHaveBeenCalledTimes(9);
+      await jest.advanceTimersByTimeAsync(5 * MINUTE_MS + 1000);
+      expect(engineFactory.create).toHaveBeenCalledTimes(10);
+    });
+
+    it('wait no longer than the reconnectMaxDelay a session sets', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(
+        createMockSession({ config: { reconnectMaxDelay: MINUTE_MS } }),
+      );
+      await startThatFails();
+
+      // Waits of 5, 10, 20, 40, 60, 60 and 60 s, with jitter, all end by 262 s
+      await jest.advanceTimersByTimeAsync(5 * MINUTE_MS);
+      expect(engineFactory.create).toHaveBeenCalledTimes(8);
+    });
+
+    it('stop once a session that caps them has used its attempts', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ config: { maxReconnectAttempts: 2 } }));
+      await startThatFails();
+
+      await jest.advanceTimersByTimeAsync(60 * MINUTE_MS);
+      expect(engineFactory.create).toHaveBeenCalledTimes(3);
+    });
+
+    it('give the failed engine the longer time to close its browser', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      await startThatFails();
+
+      expect(mockEngine.destroy).toHaveBeenCalledWith({ closeTimeoutMs: 60 * 1000 });
+    });
   });
 });

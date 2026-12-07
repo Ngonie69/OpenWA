@@ -307,7 +307,8 @@ stateDiagram-v2
 ```json
 {
   "autoReconnect": true,
-  "maxReconnectAttempts": 5,
+  "reconnectBaseDelay": 5000,
+  "reconnectMaxDelay": 300000,
   "readyTimeoutMs": 300000,
   "puppeteer": {
     "headless": true,
@@ -321,6 +322,8 @@ stateDiagram-v2
   }
 }
 ```
+
+A dropped or stuck session is reconnected with an exponential backoff that starts at `reconnectBaseDelay` (ms), doubles after each failed attempt and stays at `reconnectMaxDelay` (ms) once it gets there. It keeps trying until a start succeeds, so a session outlives a host that is stalled for longer than a few attempts. To give up instead, set `maxReconnectAttempts`. Once that many attempts have failed, the session is left `failed` until it is started again.
 
 ---
 

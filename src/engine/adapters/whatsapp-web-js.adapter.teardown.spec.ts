@@ -28,6 +28,16 @@ function spawnStandInBrowser(): ChildProcess {
   return spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
 }
 
+/** A browser that shuts down by itself after a while, with exit code 0, as Chrome does when closed. */
+function spawnBrowserThatExitsAfter(ms: number): ChildProcess {
+  return spawn(process.execPath, ['-e', `setTimeout(() => process.exit(0), ${ms})`], { stdio: 'ignore' });
+}
+
+/** True when the process ended by itself rather than being killed. */
+function exitedByItself(child: ChildProcess): boolean {
+  return child.exitCode === 0 && child.signalCode === null;
+}
+
 function exited(child: ChildProcess): Promise<void> {
   return new Promise(resolve => {
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -42,11 +52,11 @@ function isRunning(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
 
-async function startedAdapter(): Promise<WhatsAppWebJsAdapter> {
+async function startedAdapter(closeTimeoutMs = CLOSE_TIMEOUT_MS): Promise<WhatsAppWebJsAdapter> {
   const adapter = new WhatsAppWebJsAdapter({
     sessionId: 'teardown',
     sessionDataPath: './data/test-sessions',
-    browserCloseTimeoutMs: CLOSE_TIMEOUT_MS,
+    browserCloseTimeoutMs: closeTimeoutMs,
   });
   await adapter.initialize({});
   return adapter;
@@ -118,32 +128,93 @@ describe('WhatsAppWebJsAdapter closing its browser', () => {
   });
 
   describe('when the browser closes in time', () => {
-    it('disconnect leaves the process alone', async () => {
+    /** The close that Puppeteer makes: the browser shuts down, and the close settles once it has. */
+    function closeEndsBrowser(outcome: 'resolves' | 'rejects'): void {
+      fakeClient.destroy.mockImplementation(async () => {
+        browser.kill();
+        await exited(browser);
+        if (outcome === 'rejects') throw new Error('Target closed');
+      });
+    }
+
+    it('disconnect returns as soon as the browser has gone', async () => {
+      closeEndsBrowser('resolves');
+      const adapter = await startedAdapter(10_000);
+      const startedAt = Date.now();
+
+      await adapter.disconnect();
+
+      expect(fakeClient.destroy).toHaveBeenCalledTimes(1);
+      expect(isRunning(browser)).toBe(false);
+      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+    }, 15000);
+
+    it('destroy still reports a close that failed', async () => {
+      closeEndsBrowser('rejects');
+      const adapter = await startedAdapter();
+
+      await expect(adapter.destroy()).rejects.toThrow('Target closed');
+    }, 15000);
+
+    it('disconnect swallows a close that failed', async () => {
+      closeEndsBrowser('rejects');
+      const adapter = await startedAdapter();
+
+      await adapter.disconnect();
+
+      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    }, 15000);
+  });
+
+  // whatsapp-web.js's destroy skips the close, and returns at once, when its connection to the browser
+  // has already dropped. After a disconnect that is always so: it is closing the browser itself.
+  describe('when the close returns while the browser is still running', () => {
+    it('disconnect ends a browser that does not exit in time', async () => {
       fakeClient.destroy.mockResolvedValue(undefined);
       const adapter = await startedAdapter();
 
       await adapter.disconnect();
 
-      expect(fakeClient.destroy).toHaveBeenCalledTimes(1);
-      expect(isRunning(browser)).toBe(true);
+      expect(isRunning(browser)).toBe(false);
       expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
-    });
+    }, 15000);
 
-    it('destroy still reports a close that failed', async () => {
+    it('destroy ends a browser that does not exit in time, even when the close failed', async () => {
       fakeClient.destroy.mockRejectedValue(new Error('Target closed'));
       const adapter = await startedAdapter();
 
-      await expect(adapter.destroy()).rejects.toThrow('Target closed');
-      expect(isRunning(browser)).toBe(true);
-    });
+      await adapter.destroy();
 
-    it('disconnect swallows a close that failed', async () => {
-      fakeClient.destroy.mockRejectedValue(new Error('Target closed'));
-      const adapter = await startedAdapter();
+      expect(isRunning(browser)).toBe(false);
+    }, 15000);
+
+    it('waits for a browser that exits by itself, so the next start finds the profile free', async () => {
+      browser.kill();
+      await exited(browser);
+      browser = spawnBrowserThatExitsAfter(500);
+      fakeClient.browserProcess = browser;
+      fakeClient.destroy.mockResolvedValue(undefined);
+      const adapter = await startedAdapter(10_000);
 
       await adapter.disconnect();
 
-      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
-    });
+      expect(isRunning(browser)).toBe(false);
+      expect(exitedByItself(browser)).toBe(true);
+    }, 15000);
+
+    it('destroy gives the browser the longer time it is asked for', async () => {
+      browser.kill();
+      await exited(browser);
+      browser = spawnBrowserThatExitsAfter(800);
+      fakeClient.browserProcess = browser;
+      fakeClient.destroy.mockResolvedValue(undefined);
+      // The engine's own time is too short for this browser, the one destroy is given is not
+      const adapter = await startedAdapter(CLOSE_TIMEOUT_MS);
+
+      await adapter.destroy({ closeTimeoutMs: 10_000 });
+
+      expect(exitedByItself(browser)).toBe(true);
+    }, 15000);
   });
 });

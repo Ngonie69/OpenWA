@@ -22,12 +22,34 @@ import { HookManager } from '../../core/hooks';
 interface ReconnectState {
   attempts: number;
   timer: NodeJS.Timeout | null;
+  /** Infinity unless the session's config sets maxReconnectAttempts. */
   maxAttempts: number;
   baseDelay: number;
+  maxDelay: number;
 }
 
 /** How long a session may sit in initializing or authenticating before its engine is restarted. */
 const DEFAULT_READY_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** First wait before a reconnect. Each failed attempt doubles it, up to DEFAULT_RECONNECT_MAX_DELAY_MS. */
+const DEFAULT_RECONNECT_BASE_DELAY_MS = 5000;
+
+/**
+ * Longest wait between two reconnect attempts. Reconnects go on at this pace for as long as they
+ * fail, unless the session's config caps them. A cap of five attempts used to be spent in about
+ * thirteen minutes, so a host stalled for longer than that (a disk defrag, an update) left the session
+ * down for good, although its saved login would have worked again minutes later.
+ */
+const DEFAULT_RECONNECT_MAX_DELAY_MS = 5 * 60 * 1000;
+
+/**
+ * How long a browser the gateway tears down by itself (a failed start, a stuck start, the old engine
+ * of a reconnect) may take to exit before its process is ended. Nobody waits on these, unlike a stop
+ * or a delete, so the browser gets longer to finish writing its profile. On a stalled host a clean
+ * exit can take far longer than the engine's own 15 seconds, and ending Chrome while WhatsApp Web is
+ * still writing its keys risks the saved login.
+ */
+const BACKGROUND_BROWSER_CLOSE_TIMEOUT_MS = 60 * 1000;
 
 /** Gap between restored sessions at startup, so their browsers do not all launch at once. */
 const RESTORE_STAGGER_MS = 3000;
@@ -329,14 +351,16 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
     // Initialize reconnect state
     const config = session.config as {
-      maxReconnectAttempts?: number;
-      reconnectBaseDelay?: number;
+      maxReconnectAttempts?: number | null;
+      reconnectBaseDelay?: number | null;
+      reconnectMaxDelay?: number | null;
     } | null;
     this.reconnectStates.set(id, {
       attempts: 0,
       timer: null,
-      maxAttempts: config?.maxReconnectAttempts ?? 5,
-      baseDelay: config?.reconnectBaseDelay ?? 5000,
+      maxAttempts: config?.maxReconnectAttempts ?? Number.POSITIVE_INFINITY,
+      baseDelay: config?.reconnectBaseDelay ?? DEFAULT_RECONNECT_BASE_DELAY_MS,
+      maxDelay: config?.reconnectMaxDelay ?? DEFAULT_RECONNECT_MAX_DELAY_MS,
     });
 
     try {
@@ -401,7 +425,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         this.clearReadyWatchdog(id);
         this.engines.delete(id);
         try {
-          await engine.destroy();
+          await engine.destroy({ closeTimeoutMs: BACKGROUND_BROWSER_CLOSE_TIMEOUT_MS });
         } catch (destroyError: unknown) {
           this.logger.warn(`Destroying the failed engine for ${session.name} failed`, {
             sessionId: id,
@@ -585,8 +609,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
   /**
    * The engine has sat in initializing or authenticating for the whole timeout. Tear it down and go
-   * through the reconnect backoff; once that is spent, mark the session failed so it reads as broken
-   * rather than as forever on its way up.
+   * through the reconnect backoff. If the session's config caps the attempts and they are spent, mark
+   * the session failed so it reads as broken rather than as forever on its way up.
    */
   private async restartStuckEngine(
     id: string,
@@ -608,7 +632,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     // Removed before the teardown, so the events it fires on the way out are ignored
     this.engines.delete(id);
     try {
-      await engine.destroy();
+      await engine.destroy({ closeTimeoutMs: BACKGROUND_BROWSER_CLOSE_TIMEOUT_MS });
     } catch (error: unknown) {
       this.logger.warn(`Destroying the stuck engine for ${session.name} failed`, {
         sessionId: id,
@@ -641,19 +665,19 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       return false;
     }
 
-    // Exponential backoff: baseDelay * 2^attempts (with jitter)
-    const delay = state.baseDelay * Math.pow(2, state.attempts) + Math.random() * 1000;
+    // Exponential backoff, baseDelay * 2^attempts, held at maxDelay once it gets there (with jitter).
+    // The exponent is capped so that endless attempts never reach Infinity * 0.
+    const backoff = state.baseDelay * Math.pow(2, Math.min(state.attempts, 30));
+    const delay = Math.min(backoff, state.maxDelay) + Math.random() * 1000;
     state.attempts++;
 
-    this.logger.log(
-      `Scheduling reconnect attempt ${state.attempts}/${state.maxAttempts} in ${Math.round(delay / 1000)}s`,
-      {
-        sessionId: id,
-        attempt: state.attempts,
-        delayMs: delay,
-        action: 'reconnect_scheduled',
-      },
-    );
+    const ofMax = Number.isFinite(state.maxAttempts) ? `/${state.maxAttempts}` : '';
+    this.logger.log(`Scheduling reconnect attempt ${state.attempts}${ofMax} in ${Math.round(delay / 1000)}s`, {
+      sessionId: id,
+      attempt: state.attempts,
+      delayMs: delay,
+      action: 'reconnect_scheduled',
+    });
 
     state.timer = setTimeout(() => {
       state.timer = null;
@@ -667,10 +691,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     if (this.reconnectStates.get(id) !== state) return;
 
     try {
-      // Clean up old engine
+      // Clean up old engine. Its browser must have exited before the next one launches against the
+      // same profile, and nobody is waiting, so it gets the longer time to close.
       const oldEngine = this.engines.get(id);
       if (oldEngine) {
-        await oldEngine.destroy();
+        await oldEngine.destroy({ closeTimeoutMs: BACKGROUND_BROWSER_CLOSE_TIMEOUT_MS });
         // Only if it is still the old one: a start made while its browser closed has its own engine
         if (this.engines.get(id) === oldEngine) {
           this.engines.delete(id);
